@@ -1,0 +1,155 @@
+#!/bin/bash
+set -eux
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Update packages
+apt-get update
+
+# Install iptables persistence
+apt-get install -y iptables-persistent netfilter-persistent
+
+# Enable IP forwarding immediately
+sysctl -w net.ipv4.ip_forward=1
+
+# Enable IP forwarding permanently
+echo "net.ipv4.ip_forward=1" >> /etc/sysctl.conf
+sysctl -p
+
+# Detect the primary network interface (ens5, eth0, etc.)
+IFACE=$(ip route | awk '/default/ {print $5}')
+
+# Configure NAT
+iptables -t nat -A POSTROUTING -o ${IFACE} -j MASQUERADE
+iptables -A FORWARD -i ${IFACE} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FORWARD -o ${IFACE} -j ACCEPT
+
+# Save iptables rules
+netfilter-persistent save
+systemctl enable netfilter-persistent
+
+# Hostname
+hostnamectl set-hostname master
+
+# Update system
+apt-get update
+apt-get upgrade -y
+
+# Install AWS CLI
+apt-get install -y curl unzip
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+unzip awscliv2.zip
+./aws/install
+
+# Configure /etc/hosts
+cat <<EOF >> /etc/hosts
+10.0.1.174 master
+10.0.2.211 worker1
+10.0.2.167 worker2
+EOF
+
+# Disable swap
+swapoff -a
+sed -i '/ swap / s/^/#/' /etc/fstab
+
+# Kernel modules
+cat <<EOF > /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+
+modprobe overlay
+modprobe br_netfilter
+
+# Sysctl
+cat <<EOF > /etc/sysctl.d/k8s.conf
+net.ipv4.ip_forward=1
+net.bridge.bridge-nf-call-iptables=1
+net.bridge.bridge-nf-call-ip6tables=1
+EOF
+
+sysctl --system
+
+# Install prerequisites
+apt-get install -y software-properties-common gpg apt-transport-https ca-certificates
+
+# Install CRI-O
+KUBERNETES_VERSION=v1.35
+
+# Load required kernel modules
+cat <<EOF | sudo tee /etc/modules-load.d/crio.conf
+overlay
+br_netfilter
+EOF
+
+sudo modprobe overlay
+sudo modprobe br_netfilter
+
+# Set up required sysctl parameters
+cat <<EOF | sudo tee /etc/sysctl.d/99-kubernetes-cri.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.ipv4.ip_forward                 = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+EOF
+
+sudo sysctl --system
+
+CRIO_VERSION=v1.32
+sudo apt-get update && sudo apt-get install -y curl gpg
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL https://download.opensuse.org/repositories/isv:/cri-o:/stable:/$CRIO_VERSION/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/cri-o-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/cri-o-apt-keyring.gpg] https://download.opensuse.org/repositories/isv:/cri-o:/stable:/$CRIO_VERSION/deb/ /" | sudo tee /etc/apt/sources.list.d/cri-o.list
+
+sudo apt-get update
+sudo apt-get install -y cri-o
+sudo systemctl enable --now crio
+systemctl restart crio
+
+# Kubernetes repository
+curl -fsSL https://pkgs.k8s.io/core:/stable:/${KUBERNETES_VERSION}/deb/Release.key \
+| gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${KUBERNETES_VERSION}/deb/ /" \
+> /etc/apt/sources.list.d/kubernetes.list
+
+apt-get update
+
+# Install Kubernetes
+apt-get install -y kubelet kubeadm kubectl
+
+apt-mark hold kubelet kubeadm kubectl
+
+# Initialize Kubernetes
+kubeadm init \
+--cri-socket=unix:///var/run/crio/crio.sock \
+--apiserver-advertise-address=10.0.1.174 \
+--pod-network-cidr=192.168.0.0/16
+
+# Configure kubectl
+mkdir -p /home/ubuntu/.kube
+cp /etc/kubernetes/admin.conf /home/ubuntu/.kube/config
+chown ubuntu:ubuntu /home/ubuntu/.kube/config
+
+# Install Calico
+su - ubuntu -c "kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.29.0/manifests/calico.yaml"
+
+# Wait for the API server and Calico to settle
+sleep 30
+systemctl enable kubelet
+
+
+# Generate join command
+JOIN_CMD=$(kubeadm token create --print-join-command)
+
+sleep 30
+
+# Save to SSM Parameter Store
+aws ssm put-parameter \
+--name "/k8s/join-command" \
+--value "$JOIN_CMD" \
+--type String \
+--overwrite \
+--region us-east-2
+
+echo 'export KUBECONFIG=/etc/kubernetes/admin.conf' >> ~/.bashrc
+
